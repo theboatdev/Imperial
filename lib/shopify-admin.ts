@@ -33,6 +33,7 @@ export interface CreateDraftOrderInput {
   /** ISO currency code from cart (AED, USD, …) — informational; Admin uses shop/variant currency */
   currencyCode?: string;
   tags?: string[];
+  shippingLine?: { title: string; price: string };
 }
 
 export interface CreateDraftOrderResult {
@@ -41,9 +42,6 @@ export interface CreateDraftOrderResult {
   invoiceUrl: string | null;
   stub: boolean;
 }
-
-/** Best-effort idempotency for draft orders created from a payment ref (process-local). */
-const createdDraftsByPaymentRef = new Map<string, CreateDraftOrderResult>();
 
 function adminEndpoint(): string {
   const domain = process.env.NEXT_PUBLIC_SHOPIFY_STORE_DOMAIN;
@@ -72,30 +70,25 @@ const DRAFT_ORDER_CREATE = `
 
 /**
  * Create a Shopify Draft Order from paid checkout details.
- * Stubs when SHOPIFY_ADMIN_TOKEN is missing so local verify/webhook flows still succeed.
  */
 export async function createDraftOrder(
-  input: CreateDraftOrderInput,
-  paymentRef?: string
+  input: CreateDraftOrderInput
 ): Promise<CreateDraftOrderResult> {
-  if (paymentRef && createdDraftsByPaymentRef.has(paymentRef)) {
-    return createdDraftsByPaymentRef.get(paymentRef)!;
-  }
-
   const token = process.env.SHOPIFY_ADMIN_TOKEN?.trim();
 
   if (!token) {
+    if (process.env.NODE_ENV !== 'development') {
+      throw new Error('SHOPIFY_ADMIN_TOKEN is not configured');
+    }
     console.warn(
-      '[shopify-admin] SHOPIFY_ADMIN_TOKEN missing — stubbing draftOrderCreate'
+      '[shopify-admin] SHOPIFY_ADMIN_TOKEN missing — stubbing draftOrderCreate (development only)'
     );
-    const stub: CreateDraftOrderResult = {
-      id: `gid://shopify/DraftOrder/STUB_${paymentRef || Date.now()}`,
-      name: `#STUB-${(paymentRef || 'LOCAL').slice(0, 12)}`,
+    return {
+      id: `gid://shopify/DraftOrder/DEV_${Date.now()}`,
+      name: '#DEV-LOCAL',
       invoiceUrl: null,
       stub: true,
     };
-    if (paymentRef) createdDraftsByPaymentRef.set(paymentRef, stub);
-    return stub;
   }
 
   const lineItems = input.lineItems.map((item) => {
@@ -146,6 +139,7 @@ export async function createDraftOrder(
           }
         : shipping,
       taxExempt: false,
+      ...(input.shippingLine ? { shippingLine: input.shippingLine } : {}),
     },
   };
 
@@ -191,17 +185,10 @@ export async function createDraftOrder(
     throw new Error('Shopify Admin draftOrderCreate returned no draft order');
   }
 
-  const result: CreateDraftOrderResult = {
+  return {
     id: draft.id,
     name: draft.name,
     invoiceUrl: draft.invoiceUrl ?? null,
     stub: false,
   };
-
-  if (paymentRef) createdDraftsByPaymentRef.set(paymentRef, result);
-  return result;
-}
-
-export function hasCreatedDraftForPayment(paymentRef: string): boolean {
-  return createdDraftsByPaymentRef.has(paymentRef);
 }

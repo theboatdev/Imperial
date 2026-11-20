@@ -5,14 +5,10 @@ import { useTranslations } from 'next-intl';
 import { useSearchParams } from 'next/navigation';
 import { Suspense, useEffect, useState } from 'react';
 import { useCartStore } from '@/lib/cart-store';
-import {
-  CHECKOUT_STORAGE_KEY,
-  type CheckoutPayload,
-} from '@/lib/checkout-types';
 
 type VerifyState =
   | { phase: 'loading' }
-  | { phase: 'success'; orderName: string; stub: boolean }
+  | { phase: 'success'; orderName: string }
   | { phase: 'error'; message: string };
 
 function SuccessContent() {
@@ -39,28 +35,17 @@ function SuccessContent() {
         return;
       }
 
-      let checkoutPayload: CheckoutPayload | string | undefined;
-      try {
-        const keyed = sessionStorage.getItem(`${CHECKOUT_STORAGE_KEY}:${ref}`);
-        const generic = sessionStorage.getItem(CHECKOUT_STORAGE_KEY);
-        const raw = keyed || generic;
-        if (raw) checkoutPayload = JSON.parse(raw) as CheckoutPayload;
-      } catch {
-        // ignore storage parse errors
-      }
-
       try {
         const res = await fetch('/api/payment/verify-order', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ orderRef: ref, checkoutPayload }),
+          body: JSON.stringify({ orderRef: ref }),
         });
         const data = (await res.json()) as {
           ok?: boolean;
           paid?: boolean;
-          stub?: boolean;
           error?: string;
-          draftOrder?: { name?: string; stub?: boolean };
+          orderName?: string | null;
         };
 
         if (!res.ok || !data.ok) {
@@ -68,18 +53,11 @@ function SuccessContent() {
         }
 
         clearCart();
-        try {
-          sessionStorage.removeItem(CHECKOUT_STORAGE_KEY);
-          sessionStorage.removeItem(`${CHECKOUT_STORAGE_KEY}:${ref}`);
-        } catch {
-          // ignore
-        }
 
         if (!cancelled) {
           setState({
             phase: 'success',
-            orderName: data.draftOrder?.name || ref,
-            stub: Boolean(data.stub || data.draftOrder?.stub),
+            orderName: data.orderName || ref,
           });
         }
       } catch (err) {
@@ -149,9 +127,6 @@ function SuccessContent() {
       <p style={{ color: 'var(--muted)', fontSize: '14px', lineHeight: 1.7, maxWidth: '520px', margin: '0 auto 12px' }}>
         {t('successMessage', { order: state.orderName })}
       </p>
-      {state.stub && (
-        <p style={{ fontSize: '12px', color: 'var(--muted)', marginBottom: '24px' }}>{t('stubNote')}</p>
-      )}
       <div style={{ display: 'flex', gap: '12px', justifyContent: 'center', flexWrap: 'wrap', marginTop: '20px' }}>
         <Link href="/products" className="btn primary">
           {tCart('continueShopping')}

@@ -1,16 +1,15 @@
 'use client';
 
 import Image from 'next/image';
-import { Link, useRouter } from '@/i18n/navigation';
+import { Link } from '@/i18n/navigation';
 import { useLocale, useTranslations } from 'next-intl';
 import { useEffect, useMemo, useState } from 'react';
 import { useCartStore } from '@/lib/cart-store';
 import { useVatStore } from '@/lib/vat-store';
 import { formatPrice } from '@/lib/utils';
 import {
-  CHECKOUT_STORAGE_KEY,
   shippingCostForSubtotal,
-  type CheckoutPayload,
+  type CheckoutRequest,
 } from '@/lib/checkout-types';
 
 const EMIRATES = [
@@ -28,7 +27,6 @@ export default function CheckoutPage() {
   const tForms = useTranslations('Forms');
   const tCart = useTranslations('Cart');
   const locale = useLocale();
-  const router = useRouter();
 
   const items = useCartStore((s) => s.items);
   const subtotalStr = useCartStore((s) => s.subtotal());
@@ -57,20 +55,16 @@ export default function CheckoutPage() {
 
   const subtotalNum = parseFloat(subtotalStr) || 0;
   const shippingCost = shippingCostForSubtotal(subtotalNum);
-  const vatAmount = subtotalNum * vatRate;
   const grandTotal = subtotalNum + shippingCost;
+  const vatAmount = grandTotal - grandTotal / (1 + vatRate);
 
   const lineItems = useMemo(
     () =>
       items.map((item) => ({
         merchandiseId: item.merchandiseId,
         quantity: item.quantity,
-        title: item.title,
-        variantTitle: item.variantTitle,
-        priceAmount: item.price.amount,
-        currencyCode: item.price.currencyCode || currencyCode,
       })),
-    [items, currencyCode]
+    [items]
   );
 
   if (!mounted) {
@@ -103,7 +97,7 @@ export default function CheckoutPage() {
     setError(null);
     setSubmitting(true);
 
-    const payload: CheckoutPayload = {
+    const payload: CheckoutRequest = {
       items: lineItems,
       customer: {
         firstName: firstName.trim(),
@@ -119,16 +113,10 @@ export default function CheckoutPage() {
         country: 'AE',
         zip: zip.trim(),
       },
-      currencyCode,
-      amountMajor: grandTotal,
       locale,
     };
 
     try {
-      if (typeof window !== 'undefined') {
-        sessionStorage.setItem(CHECKOUT_STORAGE_KEY, JSON.stringify(payload));
-      }
-
       const res = await fetch('/api/payment/create-order', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -139,33 +127,13 @@ export default function CheckoutPage() {
         paymentUrl?: string;
         orderRef?: string;
         error?: string;
-        stub?: boolean;
       };
 
       if (!res.ok || !data.paymentUrl) {
         throw new Error(data.error || t('createOrderError'));
       }
 
-      if (data.orderRef && typeof window !== 'undefined') {
-        sessionStorage.setItem(
-          `${CHECKOUT_STORAGE_KEY}:${data.orderRef}`,
-          JSON.stringify(payload)
-        );
-      }
-
-      const url = data.paymentUrl;
-      if (url.startsWith('/') || url.includes(window.location.host)) {
-        // Local stub or same-origin success URL — keep locale via next-intl router when relative
-        try {
-          const parsed = new URL(url, window.location.origin);
-          const path = parsed.pathname.replace(/^\/(en|ar|zh|ru)/, '') || '/';
-          router.push(`${path}${parsed.search}`);
-        } catch {
-          window.location.href = url;
-        }
-      } else {
-        window.location.href = url;
-      }
+      window.location.href = data.paymentUrl;
     } catch (err) {
       setError(err instanceof Error ? err.message : t('createOrderError'));
       setSubmitting(false);
