@@ -1,12 +1,8 @@
 import { getDb } from './mongodb';
 import type { CheckoutCustomer, CheckoutShippingAddress, PricedLine } from './checkout-types';
+import type { ShopifyOrder } from './shopify-admin';
 
 export type PaymentStatus = 'pending' | 'processing' | 'fulfilled' | 'amount_mismatch';
-
-export interface ShopifyOrderRef {
-  id: string;
-  name: string;
-}
 
 export interface PaymentRecord {
   _id: string;
@@ -20,7 +16,8 @@ export interface PaymentRecord {
   shippingMinor: number;
   totalMinor: number;
   locale: string;
-  shopifyOrder?: ShopifyOrderRef;
+  shopifyDraft?: ShopifyOrder;
+  shopifyOrder?: ShopifyOrder;
   lastError?: string;
   claimedAt?: Date;
   fulfilledAt?: Date;
@@ -29,6 +26,7 @@ export interface PaymentRecord {
 }
 
 const STALE_CLAIM_MS = 2 * 60 * 1000;
+const MAX_ERROR_LENGTH = 500;
 
 async function collection() {
   const db = await getDb();
@@ -64,7 +62,7 @@ export async function claimPayment(ref: string): Promise<PaymentRecord | null> {
   );
 }
 
-export async function markFulfilled(ref: string, shopifyOrder: ShopifyOrderRef): Promise<void> {
+export async function markFulfilled(ref: string, shopifyOrder: ShopifyOrder): Promise<void> {
   const col = await collection();
   const now = new Date();
   await col.updateOne(
@@ -81,17 +79,22 @@ export async function releaseClaim(ref: string, error: string): Promise<void> {
   await col.updateOne(
     { _id: ref, status: 'processing' },
     {
-      $set: { status: 'pending', lastError: error.slice(0, 500), updatedAt: new Date() },
+      $set: { status: 'pending', lastError: error.slice(0, MAX_ERROR_LENGTH), updatedAt: new Date() },
       $unset: { claimedAt: '' },
     }
   );
+}
+
+export async function recordDraft(ref: string, shopifyDraft: ShopifyOrder): Promise<void> {
+  const col = await collection();
+  await col.updateOne({ _id: ref }, { $set: { shopifyDraft, updatedAt: new Date() } });
 }
 
 export async function recordClaimError(ref: string, error: string): Promise<void> {
   const col = await collection();
   await col.updateOne(
     { _id: ref, status: 'processing' },
-    { $set: { lastError: error.slice(0, 500), updatedAt: new Date() } }
+    { $set: { lastError: error.slice(0, MAX_ERROR_LENGTH), updatedAt: new Date() } }
   );
 }
 
@@ -99,6 +102,12 @@ export async function markAmountMismatch(ref: string, detail: string): Promise<v
   const col = await collection();
   await col.updateOne(
     { _id: ref, status: { $ne: 'fulfilled' } },
-    { $set: { status: 'amount_mismatch', lastError: detail.slice(0, 500), updatedAt: new Date() } }
+    {
+      $set: {
+        status: 'amount_mismatch',
+        lastError: detail.slice(0, MAX_ERROR_LENGTH),
+        updatedAt: new Date(),
+      },
+    }
   );
 }

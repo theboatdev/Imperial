@@ -1,48 +1,59 @@
-/**
- * Shopify Admin API helpers (server-side only).
- * Used after N-Genius payment confirmation to create a Draft Order.
- */
-
+import { decimalToMinor } from './money';
 import { clearShopifyAdminToken, getShopifyAdminToken } from './shopify-admin-token';
+import { errorMessage } from './utils';
 
 export interface DraftOrderLineItem {
   variantId: string;
   quantity: number;
-  /** Optional title fallback when variant is unknown */
-  title?: string;
-  price?: string;
+  price: string;
 }
 
 export interface DraftOrderAddress {
   firstName: string;
   lastName: string;
   address1: string;
-  address2?: string;
+  address2: string;
   city: string;
   province: string;
   country: string;
-  zip?: string;
-  phone?: string;
+  zip: string;
+  phone: string;
 }
 
 export interface CreateDraftOrderInput {
   lineItems: DraftOrderLineItem[];
   email: string;
-  phone?: string;
   shippingAddress: DraftOrderAddress;
-  billingAddress?: DraftOrderAddress;
   note: string;
-  /** ISO currency code from cart (AED, USD, …) — informational; Admin uses shop/variant currency */
-  currencyCode?: string;
-  tags?: string[];
-  shippingLine?: { title: string; price: string };
+  currencyCode: string;
+  tags: string[];
+  shippingLine: { title: string; price: string };
 }
 
-export interface CreateDraftOrderResult {
+export interface ShopifyOrder {
   id: string;
   name: string;
-  invoiceUrl: string | null;
-  stub: boolean;
+}
+
+export interface DraftOrder {
+  id: string;
+  name: string;
+  totalMinor: number;
+  currencyCode: string;
+  order: ShopifyOrder | null;
+}
+
+interface DraftOrderNode {
+  id: string;
+  name: string;
+  tags: string[];
+  totalPriceSet: { shopMoney: { amount: string; currencyCode: string } };
+  order: ShopifyOrder | null;
+}
+
+interface DraftOrderPayload {
+  draftOrder: DraftOrderNode | null;
+  userErrors: Array<{ message: string }>;
 }
 
 function adminEndpoint(): string {
@@ -54,18 +65,52 @@ function adminEndpoint(): string {
   return `https://${domain}/admin/api/${version}/graphql.json`;
 }
 
+const DRAFT_ORDER_FIELDS = `
+  id
+  name
+  tags
+  totalPriceSet {
+    shopMoney {
+      amount
+      currencyCode
+    }
+  }
+  order {
+    id
+    name
+  }
+`;
+
 const DRAFT_ORDER_CREATE = `
   mutation draftOrderCreate($input: DraftOrderInput!) {
     draftOrderCreate(input: $input) {
       draftOrder {
-        id
-        name
-        invoiceUrl
+        ${DRAFT_ORDER_FIELDS}
       }
       userErrors {
-        field
         message
       }
+    }
+  }
+`;
+
+const DRAFT_ORDER_COMPLETE = `
+  mutation draftOrderComplete($id: ID!) {
+    draftOrderComplete(id: $id) {
+      draftOrder {
+        ${DRAFT_ORDER_FIELDS}
+      }
+      userErrors {
+        message
+      }
+    }
+  }
+`;
+
+const DRAFT_ORDER_BY_ID = `
+  query draftOrderById($id: ID!) {
+    draftOrder(id: $id) {
+      ${DRAFT_ORDER_FIELDS}
     }
   }
 `;
@@ -74,9 +119,7 @@ const DRAFT_ORDERS_BY_TAG = `
   query draftOrdersByTag($query: String!) {
     draftOrders(first: 5, query: $query) {
       nodes {
-        id
-        name
-        tags
+        ${DRAFT_ORDER_FIELDS}
       }
     }
   }
@@ -96,16 +139,21 @@ async function adminToken(): Promise<string | null> {
   try {
     return await getShopifyAdminToken();
   } catch (error) {
-    throw new ShopifyRejectedError(error instanceof Error ? error.message : String(error));
+    throw new ShopifyRejectedError(errorMessage(error));
   }
 }
 
-async function adminRequest<T>(
-  token: string,
-  query: string,
-  variables: Record<string, unknown>
-): Promise<T> {
+async function requireAdminToken(): Promise<string> {
+  const token = await adminToken();
+  if (!token) {
+    throw new ShopifyRejectedError('Shopify admin credentials are not configured');
+  }
+  return token;
+}
+
+async function adminRequest<T>(query: string, variables: Record<string, unknown>): Promise<T> {
   const url = adminEndpoint();
+  const token = await requireAdminToken();
   const send = (accessToken: string) =>
     fetch(url, {
       method: 'POST',
@@ -121,8 +169,8 @@ async function adminRequest<T>(
   let response = await send(token);
   if (response.status === 401) {
     clearShopifyAdminToken();
-    const freshToken = await adminToken();
-    if (freshToken && freshToken !== token) {
+    const freshToken = await requireAdminToken();
+    if (freshToken !== token) {
       response = await send(freshToken);
     }
   }
@@ -154,116 +202,93 @@ async function adminRequest<T>(
   return json.data;
 }
 
-export async function findDraftOrderByTag(
-  tag: string
-): Promise<{ id: string; name: string } | null> {
-  const token = await adminToken();
-  if (!token) return null;
-
-  const data = await adminRequest<{
-    draftOrders: { nodes: Array<{ id: string; name: string; tags: string[] }> };
-  }>(token, DRAFT_ORDERS_BY_TAG, { query: `tag:'${tag}'` });
-
-  return data.draftOrders.nodes.find((node) => node.tags.includes(tag)) ?? null;
+function toDraftOrder(node: DraftOrderNode): DraftOrder {
+  const money = node.totalPriceSet.shopMoney;
+  return {
+    id: node.id,
+    name: node.name,
+    totalMinor: decimalToMinor(money.amount),
+    currencyCode: money.currencyCode,
+    order: node.order,
+  };
 }
 
-/**
- * Create a Shopify Draft Order from paid checkout details.
- */
-export async function createDraftOrder(
-  input: CreateDraftOrderInput
-): Promise<CreateDraftOrderResult> {
-  const token = await adminToken();
+function userErrorMessage(payload: DraftOrderPayload | null): string {
+  return (payload?.userErrors ?? []).map((error) => error.message).join('; ');
+}
 
-  if (!token) {
-    if (process.env.NODE_ENV !== 'development') {
-      throw new ShopifyRejectedError('Shopify admin credentials are not configured');
-    }
-    console.warn(
-      '[shopify-admin] Shopify admin credentials missing — stubbing draftOrderCreate (development only)'
-    );
-    return {
-      id: `gid://shopify/DraftOrder/DEV_${Date.now()}`,
-      name: '#DEV-LOCAL',
-      invoiceUrl: null,
-      stub: true,
-    };
+function developmentPlaceholder(currencyCode: string): DraftOrder {
+  const placeholder = { id: `gid://shopify/Order/DEV_${Date.now()}`, name: '#DEV-LOCAL' };
+  return { ...placeholder, totalMinor: 0, currencyCode, order: placeholder };
+}
+
+export async function getDraftOrder(id: string): Promise<DraftOrder | null> {
+  const data = await adminRequest<{ draftOrder: DraftOrderNode | null }>(DRAFT_ORDER_BY_ID, { id });
+  return data.draftOrder ? toDraftOrder(data.draftOrder) : null;
+}
+
+export async function findDraftOrderByTag(tag: string): Promise<DraftOrder | null> {
+  if (!(await adminToken())) return null;
+
+  const data = await adminRequest<{ draftOrders: { nodes: DraftOrderNode[] } }>(
+    DRAFT_ORDERS_BY_TAG,
+    { query: `tag:'${tag}'` }
+  );
+  const matches = data.draftOrders.nodes.filter((node) => node.tags.includes(tag));
+  const match = matches.find((node) => node.order) ?? matches[0];
+  return match ? toDraftOrder(match) : null;
+}
+
+export async function createDraftOrder(input: CreateDraftOrderInput): Promise<DraftOrder> {
+  if (process.env.NODE_ENV === 'development' && !(await adminToken())) {
+    return developmentPlaceholder(input.currencyCode);
   }
 
-  const lineItems = input.lineItems.map((item) => {
-    // Prefer variant ID for real inventory linkage
-    if (item.variantId?.startsWith('gid://')) {
-      return {
-        variantId: item.variantId,
-        quantity: item.quantity,
-      };
+  const data = await adminRequest<{ draftOrderCreate: DraftOrderPayload | null }>(
+    DRAFT_ORDER_CREATE,
+    {
+      input: {
+        email: input.email,
+        note: input.note,
+        tags: input.tags,
+        lineItems: input.lineItems.map(({ variantId, quantity, price }) => ({
+          variantId,
+          quantity,
+          priceOverride: { amount: price, currencyCode: input.currencyCode },
+        })),
+        shippingAddress: input.shippingAddress,
+        billingAddress: input.shippingAddress,
+        shippingLine: input.shippingLine,
+        taxExempt: false,
+      },
     }
-    return {
-      title: item.title || 'Item',
-      originalUnitPrice: item.price || '0.00',
-      quantity: item.quantity,
-    };
-  });
+  );
 
-  const shipping = {
-    firstName: input.shippingAddress.firstName,
-    lastName: input.shippingAddress.lastName,
-    address1: input.shippingAddress.address1,
-    address2: input.shippingAddress.address2 || '',
-    city: input.shippingAddress.city,
-    province: input.shippingAddress.province,
-    country: input.shippingAddress.country || 'AE',
-    zip: input.shippingAddress.zip || '',
-    phone: input.shippingAddress.phone || input.phone || '',
-  };
-
-  const variables = {
-    input: {
-      email: input.email,
-      note: input.note,
-      tags: input.tags || ['n-genius', 'headless-checkout'],
-      lineItems,
-      shippingAddress: shipping,
-      billingAddress: input.billingAddress
-        ? {
-            firstName: input.billingAddress.firstName,
-            lastName: input.billingAddress.lastName,
-            address1: input.billingAddress.address1,
-            address2: input.billingAddress.address2 || '',
-            city: input.billingAddress.city,
-            province: input.billingAddress.province,
-            country: input.billingAddress.country || 'AE',
-            zip: input.billingAddress.zip || '',
-            phone: input.billingAddress.phone || input.phone || '',
-          }
-        : shipping,
-      taxExempt: false,
-      ...(input.shippingLine ? { shippingLine: input.shippingLine } : {}),
-    },
-  };
-
-  const json = await adminRequest<{
-    draftOrderCreate?: {
-      draftOrder?: { id: string; name: string; invoiceUrl?: string | null };
-      userErrors?: Array<{ field?: string[]; message: string }>;
-    };
-  }>(token, DRAFT_ORDER_CREATE, variables);
-
-  const payload = json.draftOrderCreate;
-  const userErrors = payload?.userErrors || [];
-  if (userErrors.length) {
-    throw new ShopifyRejectedError(userErrors.map((e) => e.message).join('; '));
+  const userErrors = userErrorMessage(data.draftOrderCreate);
+  if (userErrors) {
+    throw new ShopifyRejectedError(userErrors);
   }
 
-  const draft = payload?.draftOrder;
-  if (!draft?.id) {
+  const draft = data.draftOrderCreate?.draftOrder;
+  if (!draft) {
     throw new Error('Shopify Admin draftOrderCreate returned no draft order');
   }
+  return toDraftOrder(draft);
+}
 
-  return {
-    id: draft.id,
-    name: draft.name,
-    invoiceUrl: draft.invoiceUrl ?? null,
-    stub: false,
-  };
+export async function completeDraftOrder(id: string): Promise<ShopifyOrder> {
+  const data = await adminRequest<{ draftOrderComplete: DraftOrderPayload | null }>(
+    DRAFT_ORDER_COMPLETE,
+    { id }
+  );
+
+  const order =
+    data.draftOrderComplete?.draftOrder?.order ?? (await getDraftOrder(id))?.order;
+  if (order) return order;
+
+  const userErrors = userErrorMessage(data.draftOrderComplete);
+  if (userErrors) {
+    throw new ShopifyRejectedError(userErrors);
+  }
+  throw new Error('Shopify Admin draftOrderComplete returned no order');
 }

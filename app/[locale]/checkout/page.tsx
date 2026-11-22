@@ -125,7 +125,6 @@ export default function CheckoutPage() {
 
       const data = (await res.json()) as {
         paymentUrl?: string;
-        orderRef?: string;
         error?: string;
       };
 

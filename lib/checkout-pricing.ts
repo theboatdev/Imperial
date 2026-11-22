@@ -1,3 +1,4 @@
+import { decimalToMinor, minorToDecimal } from './money';
 import { shopifyFetch } from './shopify';
 import {
   shippingCostForSubtotal,
@@ -50,23 +51,6 @@ export class CheckoutPricingError extends Error {
     super(message);
     this.name = 'CheckoutPricingError';
   }
-}
-
-function decimalToMinor(amount: string): number {
-  const trimmed = amount.trim();
-  if (!/^\d+(\.\d+)?$/.test(trimmed)) {
-    throw new CheckoutPricingError(`Invalid price "${amount}"`);
-  }
-  const [whole, frac = ''] = trimmed.split('.');
-  const fils = (frac + '00').slice(0, 2);
-  const rest = frac.slice(2);
-  let minor = parseInt(whole, 10) * 100 + parseInt(fils, 10);
-  if (rest && parseInt(rest[0], 10) >= 5) minor += 1;
-  return minor;
-}
-
-function minorToDecimal(minor: number): string {
-  return (minor / 100).toFixed(2);
 }
 
 function normaliseItems(items: unknown): CheckoutRequestItem[] {

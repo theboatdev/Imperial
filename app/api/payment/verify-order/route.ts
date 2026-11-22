@@ -1,14 +1,13 @@
 import { NextResponse } from 'next/server';
 import { isValidOrderRef } from '@/lib/ngenius';
 import { fulfilPayment } from '@/lib/payment-fulfilment';
-
-export const dynamic = 'force-dynamic';
+import { readJsonObject } from '@/lib/request-body';
 
 export async function POST(request: Request) {
-  const body = (await request.json().catch(() => ({}))) as { orderRef?: unknown };
-  const orderRef = typeof body.orderRef === 'string' ? body.orderRef.trim() : '';
+  const body = await readJsonObject(request);
+  const orderRef = typeof body?.orderRef === 'string' ? body.orderRef.trim() : '';
 
-  if (!orderRef || !isValidOrderRef(orderRef)) {
+  if (!isValidOrderRef(orderRef)) {
     return NextResponse.json({ ok: false, error: 'Invalid order reference' }, { status: 400 });
   }
 

@@ -4,15 +4,11 @@ import { routing } from '@/i18n/routing';
 import { getSiteOrigin } from '@/lib/site-url';
 import { CheckoutPricingError, priceCheckout } from '@/lib/checkout-pricing';
 import { createPendingPayment } from '@/lib/payment-store';
+import { readJsonObject } from '@/lib/request-body';
+import { validateEmail } from '@/lib/utils';
 import type { CheckoutCustomer, CheckoutShippingAddress } from '@/lib/checkout-types';
 
-export const dynamic = 'force-dynamic';
-
-function isValidEmail(email: string): boolean {
-  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
-}
-
-function str(value: unknown, max = 200): string {
+function cleanText(value: unknown, max = 200): string {
   return typeof value === 'string' ? value.trim().slice(0, max) : '';
 }
 
@@ -23,25 +19,25 @@ function validateContact(body: Record<string, unknown>):
   const s = (body.shipping || {}) as Record<string, unknown>;
 
   const customer: CheckoutCustomer = {
-    firstName: str(c.firstName, 80),
-    lastName: str(c.lastName, 80),
-    email: str(c.email, 254).toLowerCase(),
-    phone: str(c.phone, 40),
+    firstName: cleanText(c.firstName, 80),
+    lastName: cleanText(c.lastName, 80),
+    email: cleanText(c.email, 254).toLowerCase(),
+    phone: cleanText(c.phone, 40),
   };
   if (!customer.firstName || !customer.lastName || !customer.email || !customer.phone) {
     return { error: 'Contact details are required' };
   }
-  if (!isValidEmail(customer.email)) {
+  if (!validateEmail(customer.email)) {
     return { error: 'Invalid email address' };
   }
 
   const shipping: CheckoutShippingAddress = {
-    address1: str(s.address1),
-    address2: str(s.address2),
-    city: str(s.city, 80),
-    emirate: str(s.emirate, 40),
+    address1: cleanText(s.address1),
+    address2: cleanText(s.address2),
+    city: cleanText(s.city, 80),
+    emirate: cleanText(s.emirate, 40),
     country: 'AE',
-    zip: str(s.zip, 20),
+    zip: cleanText(s.zip, 20),
   };
   if (!shipping.address1 || !shipping.city || !shipping.emirate) {
     return { error: 'Delivery address is incomplete' };
@@ -50,11 +46,20 @@ function validateContact(body: Record<string, unknown>):
   return { customer, shipping };
 }
 
+function createMerchantReference(): string {
+  const timestamp = Date.now().toString(36);
+  const suffix = crypto.randomUUID().slice(0, 4);
+  return `IMP-${timestamp}-${suffix}`.toUpperCase();
+}
+
+function resolveLocale(value: unknown): string {
+  const locale = cleanText(value);
+  return (routing.locales as readonly string[]).includes(locale) ? locale : routing.defaultLocale;
+}
+
 export async function POST(request: Request) {
-  let body: Record<string, unknown>;
-  try {
-    body = (await request.json()) as Record<string, unknown>;
-  } catch {
+  const body = await readJsonObject(request);
+  if (!body) {
     return NextResponse.json({ error: 'Invalid request body' }, { status: 400 });
   }
 
@@ -63,18 +68,13 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: contact.error }, { status: 400 });
   }
 
-  const locale = (routing.locales as readonly string[]).includes(str(body.locale))
-    ? str(body.locale)
-    : routing.defaultLocale;
+  const locale = resolveLocale(body.locale);
 
   try {
     const totals = await priceCheckout(body.items);
 
     const origin = getSiteOrigin(request.url);
-    const merchantOrderReference = `IMP-${Date.now().toString(36).toUpperCase()}-${Math.random()
-      .toString(36)
-      .slice(2, 6)
-      .toUpperCase()}`;
+    const merchantOrderReference = createMerchantReference();
 
     const order = await createOrder({
       amountMinor: totals.totalMinor,

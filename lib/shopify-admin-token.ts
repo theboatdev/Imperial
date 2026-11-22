@@ -1,4 +1,5 @@
 const REFRESH_MARGIN_MS = 5 * 60 * 1000;
+const REQUEST_TIMEOUT_MS = 10_000;
 
 let cached: { token: string; expiresAt: number } | null = null;
 let pending: Promise<string> | null = null;
@@ -31,7 +32,7 @@ async function requestToken(clientId: string, clientSecret: string): Promise<str
       client_secret: clientSecret,
     }),
     cache: 'no-store',
-    signal: AbortSignal.timeout(10_000),
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
 
   const data = (await response.json().catch(() => ({}))) as {
