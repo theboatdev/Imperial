@@ -87,6 +87,14 @@ export async function releaseClaim(ref: string, error: string): Promise<void> {
   );
 }
 
+export async function recordClaimError(ref: string, error: string): Promise<void> {
+  const col = await collection();
+  await col.updateOne(
+    { _id: ref, status: 'processing' },
+    { $set: { lastError: error.slice(0, 500), updatedAt: new Date() } }
+  );
+}
+
 export async function markAmountMismatch(ref: string, detail: string): Promise<void> {
   const col = await collection();
   await col.updateOne(

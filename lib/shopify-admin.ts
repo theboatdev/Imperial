@@ -3,6 +3,8 @@
  * Used after N-Genius payment confirmation to create a Draft Order.
  */
 
+import { clearShopifyAdminToken, getShopifyAdminToken } from './shopify-admin-token';
+
 export interface DraftOrderLineItem {
   variantId: string;
   quantity: number;
@@ -68,20 +70,117 @@ const DRAFT_ORDER_CREATE = `
   }
 `;
 
+const DRAFT_ORDERS_BY_TAG = `
+  query draftOrdersByTag($query: String!) {
+    draftOrders(first: 5, query: $query) {
+      nodes {
+        id
+        name
+        tags
+      }
+    }
+  }
+`;
+
+const REQUEST_TIMEOUT_MS = 15_000;
+const REJECTED_CODES = ['THROTTLED', 'ACCESS_DENIED'];
+
+export class ShopifyRejectedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'ShopifyRejectedError';
+  }
+}
+
+async function adminToken(): Promise<string | null> {
+  try {
+    return await getShopifyAdminToken();
+  } catch (error) {
+    throw new ShopifyRejectedError(error instanceof Error ? error.message : String(error));
+  }
+}
+
+async function adminRequest<T>(
+  token: string,
+  query: string,
+  variables: Record<string, unknown>
+): Promise<T> {
+  const url = adminEndpoint();
+  const send = (accessToken: string) =>
+    fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Shopify-Access-Token': accessToken,
+      },
+      body: JSON.stringify({ query, variables }),
+      cache: 'no-store',
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+
+  let response = await send(token);
+  if (response.status === 401) {
+    clearShopifyAdminToken();
+    const freshToken = await adminToken();
+    if (freshToken && freshToken !== token) {
+      response = await send(freshToken);
+    }
+  }
+
+  if (!response.ok) {
+    const body = await response.text().catch(() => '');
+    const message = `Shopify Admin HTTP ${response.status}: ${body || response.statusText}`;
+    if (response.status >= 400 && response.status < 500 && response.status !== 408) {
+      throw new ShopifyRejectedError(message);
+    }
+    throw new Error(message);
+  }
+
+  const json = (await response.json()) as {
+    data?: T;
+    errors?: Array<{ message: string; extensions?: { code?: string } }>;
+  };
+
+  if (json.errors?.length) {
+    const message = json.errors.map((e) => e.message).join('; ');
+    if (json.errors.every((e) => REJECTED_CODES.includes(e.extensions?.code || ''))) {
+      throw new ShopifyRejectedError(message);
+    }
+    throw new Error(message);
+  }
+  if (!json.data) {
+    throw new Error('Shopify Admin returned no data');
+  }
+  return json.data;
+}
+
+export async function findDraftOrderByTag(
+  tag: string
+): Promise<{ id: string; name: string } | null> {
+  const token = await adminToken();
+  if (!token) return null;
+
+  const data = await adminRequest<{
+    draftOrders: { nodes: Array<{ id: string; name: string; tags: string[] }> };
+  }>(token, DRAFT_ORDERS_BY_TAG, { query: `tag:'${tag}'` });
+
+  return data.draftOrders.nodes.find((node) => node.tags.includes(tag)) ?? null;
+}
+
 /**
  * Create a Shopify Draft Order from paid checkout details.
  */
 export async function createDraftOrder(
   input: CreateDraftOrderInput
 ): Promise<CreateDraftOrderResult> {
-  const token = process.env.SHOPIFY_ADMIN_TOKEN?.trim();
+  const token = await adminToken();
 
   if (!token) {
     if (process.env.NODE_ENV !== 'development') {
-      throw new Error('SHOPIFY_ADMIN_TOKEN is not configured');
+      throw new ShopifyRejectedError('Shopify admin credentials are not configured');
     }
     console.warn(
-      '[shopify-admin] SHOPIFY_ADMIN_TOKEN missing — stubbing draftOrderCreate (development only)'
+      '[shopify-admin] Shopify admin credentials missing — stubbing draftOrderCreate (development only)'
     );
     return {
       id: `gid://shopify/DraftOrder/DEV_${Date.now()}`,
@@ -143,41 +242,17 @@ export async function createDraftOrder(
     },
   };
 
-  const response = await fetch(adminEndpoint(), {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-Shopify-Access-Token': token,
-    },
-    body: JSON.stringify({ query: DRAFT_ORDER_CREATE, variables }),
-    cache: 'no-store',
-  });
-
-  if (!response.ok) {
-    const body = await response.text().catch(() => '');
-    throw new Error(
-      `Shopify Admin draftOrderCreate HTTP ${response.status}: ${body || response.statusText}`
-    );
-  }
-
-  const json = (await response.json()) as {
-    data?: {
-      draftOrderCreate?: {
-        draftOrder?: { id: string; name: string; invoiceUrl?: string | null };
-        userErrors?: Array<{ field?: string[]; message: string }>;
-      };
+  const json = await adminRequest<{
+    draftOrderCreate?: {
+      draftOrder?: { id: string; name: string; invoiceUrl?: string | null };
+      userErrors?: Array<{ field?: string[]; message: string }>;
     };
-    errors?: Array<{ message: string }>;
-  };
+  }>(token, DRAFT_ORDER_CREATE, variables);
 
-  if (json.errors?.length) {
-    throw new Error(json.errors.map((e) => e.message).join('; '));
-  }
-
-  const payload = json.data?.draftOrderCreate;
+  const payload = json.draftOrderCreate;
   const userErrors = payload?.userErrors || [];
   if (userErrors.length) {
-    throw new Error(userErrors.map((e) => e.message).join('; '));
+    throw new ShopifyRejectedError(userErrors.map((e) => e.message).join('; '));
   }
 
   const draft = payload?.draftOrder;

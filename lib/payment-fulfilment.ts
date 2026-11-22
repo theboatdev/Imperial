@@ -1,11 +1,12 @@
 import { getOrderStatus, type NGeniusOrderStatus } from './ngenius';
-import { createDraftOrder } from './shopify-admin';
+import { createDraftOrder, findDraftOrderByTag, ShopifyRejectedError } from './shopify-admin';
 import { emirateLabel } from './checkout-types';
 import {
   claimPayment,
   getPayment,
   markAmountMismatch,
   markFulfilled,
+  recordClaimError,
   releaseClaim,
   type PaymentRecord,
   type ShopifyOrderRef,
@@ -17,6 +18,10 @@ export type FulfilmentResult =
   | { outcome: 'not_paid'; status: NGeniusOrderStatus }
   | { outcome: 'unknown_ref' }
   | { outcome: 'amount_mismatch' };
+
+function refTag(orderRef: string): string {
+  return `ref:${orderRef}`;
+}
 
 function buildOrderInput(payment: PaymentRecord) {
   const { customer, shipping, lines } = payment;
@@ -42,7 +47,7 @@ function buildOrderInput(payment: PaymentRecord) {
     },
     note: `N-Genius ref: ${payment._id} · ${payment.merchantOrderReference}`,
     currencyCode: payment.currencyCode,
-    tags: ['n-genius', 'headless-checkout', `ref:${payment._id}`],
+    tags: ['n-genius', 'headless-checkout', refTag(payment._id)],
     shippingLine: {
       title: payment.shippingMinor > 0 ? 'Delivery' : 'Free delivery',
       price: (payment.shippingMinor / 100).toFixed(2),
@@ -93,12 +98,22 @@ export async function fulfilPayment(orderRef: string): Promise<FulfilmentResult>
 
   let shopifyOrder: ShopifyOrderRef;
   try {
-    const order = await createDraftOrder(buildOrderInput(claimed));
+    let existing: ShopifyOrderRef | null;
+    try {
+      existing = await findDraftOrderByTag(refTag(orderRef));
+    } catch (error) {
+      throw new ShopifyRejectedError(error instanceof Error ? error.message : String(error));
+    }
+    const order = existing ?? (await createDraftOrder(buildOrderInput(claimed)));
     shopifyOrder = { id: order.id, name: order.name };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     console.error('[payment] Shopify order creation failed', orderRef, message);
-    await releaseClaim(orderRef, message);
+    if (error instanceof ShopifyRejectedError) {
+      await releaseClaim(orderRef, message);
+    } else {
+      await recordClaimError(orderRef, message);
+    }
     throw error;
   }
 
@@ -106,7 +121,7 @@ export async function fulfilPayment(orderRef: string): Promise<FulfilmentResult>
     await markFulfilled(orderRef, shopifyOrder);
   } catch (error) {
     console.error(
-      '[payment] Shopify order created but MongoDB update failed — reconcile manually',
+      '[payment] Shopify order created but MongoDB update failed — will be matched by tag on retry',
       orderRef,
       shopifyOrder,
       error
