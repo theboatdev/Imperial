@@ -42,6 +42,7 @@ export interface NGeniusOrderStatusResult {
 const REQUEST_TIMEOUT_MS = 15_000;
 const IDENTITY_MEDIA_TYPE = 'application/vnd.ni-identity.v1+json';
 const PAYMENT_MEDIA_TYPE = 'application/vnd.ni-payment.v2+json';
+const LIVE_ENVIRONMENTS = ['live', 'production', 'prod'];
 
 function apiKey(): string {
   const key = process.env.NGENIUS_API_KEY?.trim();
@@ -51,9 +52,26 @@ function apiKey(): string {
   return key;
 }
 
+function environment(): 'live' | 'sandbox' {
+  const value = process.env.NGENIUS_ENV?.trim().toLowerCase() ?? '';
+  if (LIVE_ENVIRONMENTS.includes(value)) {
+    return 'live';
+  }
+  if (value !== 'sandbox') {
+    throw new Error('NGENIUS_ENV must be set to "live" or "sandbox"');
+  }
+  if (process.env.NODE_ENV === 'production' && process.env.NGENIUS_ALLOW_SANDBOX !== 'true') {
+    throw new Error('N-Genius sandbox is not allowed in production');
+  }
+  return 'sandbox';
+}
+
+export function isSandbox(): boolean {
+  return environment() === 'sandbox';
+}
+
 function baseUrl(): string {
-  const env = (process.env.NGENIUS_ENV || 'sandbox').toLowerCase();
-  if (env === 'production' || env === 'prod' || env === 'live') {
+  if (environment() === 'live') {
     return (
       process.env.NGENIUS_BASE_URL_PROD ||
       'https://api-gateway.ngenius-payments.com'

@@ -1,6 +1,11 @@
 import { emirateLabel } from './checkout-types';
 import { minorToDecimal } from './money';
-import { getOrderStatus, type NGeniusOrderStatus, type NGeniusOrderStatusResult } from './ngenius';
+import {
+  getOrderStatus,
+  isSandbox,
+  type NGeniusOrderStatus,
+  type NGeniusOrderStatusResult,
+} from './ngenius';
 import {
   claimPayment,
   getPayment,
@@ -30,12 +35,16 @@ export type FulfilmentResult =
   | { outcome: 'unknown_ref' }
   | { outcome: 'amount_mismatch' };
 
+const SANDBOX_TAG = 'TEST-SANDBOX';
+const SANDBOX_NOTE = 'TEST PAYMENT (N-Genius sandbox, no money received). Do not ship. ';
+
 function refTag(orderRef: string): string {
   return `ref:${orderRef}`;
 }
 
 function buildOrderInput(payment: PaymentRecord): CreateDraftOrderInput {
   const { customer, shipping, lines } = payment;
+  const sandbox = isSandbox();
   return {
     lineItems: lines.map((line) => ({
       variantId: line.merchandiseId,
@@ -54,9 +63,16 @@ function buildOrderInput(payment: PaymentRecord): CreateDraftOrderInput {
       zip: shipping.zip || '',
       phone: customer.phone,
     },
-    note: `N-Genius ref: ${payment._id} · ${payment.merchantOrderReference}`,
+    note:
+      (sandbox ? SANDBOX_NOTE : '') +
+      `N-Genius ref: ${payment._id} · ${payment.merchantOrderReference}`,
     currencyCode: payment.currencyCode,
-    tags: ['n-genius', 'headless-checkout', refTag(payment._id)],
+    tags: [
+      'n-genius',
+      'headless-checkout',
+      refTag(payment._id),
+      ...(sandbox ? [SANDBOX_TAG] : []),
+    ],
     shippingLine: {
       title: payment.shippingMinor > 0 ? 'Delivery' : 'Free delivery',
       price: minorToDecimal(payment.shippingMinor),
