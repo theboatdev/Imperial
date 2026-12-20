@@ -1,124 +1,56 @@
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { NextResponse } from 'next/server';
-import { getOrderStatus } from '@/lib/ngenius';
-import { createDraftOrder, hasCreatedDraftForPayment } from '@/lib/shopify-admin';
-import {
-  decodeCheckoutPayload,
-  emirateLabel,
-} from '@/lib/checkout-types';
+import { isValidOrderRef } from '@/lib/ngenius';
+import { fulfilPayment } from '@/lib/payment-fulfilment';
+import { readJsonObject } from '@/lib/request-body';
 
-/**
- * N-Genius webhook receiver.
- * Expects payment.completed (or equivalent) events with an order reference.
- * Creates a Shopify Draft Order when payment is confirmed and payload is available.
- */
+const SECRET_HEADER = 'x-webhook-secret';
+
+type SecretCheck = 'ok' | 'denied' | 'not_configured';
+
+function digest(value: string): Buffer {
+  return createHash('sha256').update(value).digest();
+}
+
+function checkSecret(request: Request): SecretCheck {
+  const secret = process.env.NGENIUS_WEBHOOK_SECRET?.trim();
+  if (!secret) {
+    return process.env.NODE_ENV === 'production' ? 'not_configured' : 'ok';
+  }
+  const received = request.headers.get(SECRET_HEADER)?.trim() ?? '';
+  return timingSafeEqual(digest(received), digest(secret)) ? 'ok' : 'denied';
+}
+
+function findOrderRef(body: Record<string, unknown> | null): string | undefined {
+  const order = body?.order as { reference?: unknown } | null | undefined;
+  return [body?.orderReference, body?.orderRef, body?.reference, order?.reference].find(
+    (candidate): candidate is string =>
+      typeof candidate === 'string' && isValidOrderRef(candidate)
+  );
+}
+
 export async function POST(request: Request) {
+  const secretCheck = checkSecret(request);
+  if (secretCheck === 'not_configured') {
+    console.error('[payment/webhook] NGENIUS_WEBHOOK_SECRET is not configured');
+    return NextResponse.json({ error: 'Webhook is not configured' }, { status: 503 });
+  }
+  if (secretCheck === 'denied') {
+    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+  }
+
+  const orderRef = findOrderRef(await readJsonObject(request));
+
+  if (!orderRef) {
+    console.warn('[payment/webhook] No valid order reference');
+    return NextResponse.json({ received: true, skipped: true, reason: 'no_order_ref' });
+  }
+
   try {
-    const body = (await request.json().catch(() => ({}))) as Record<string, unknown>;
-
-    const eventName =
-      (typeof body.eventName === 'string' && body.eventName) ||
-      (typeof body.event === 'string' && body.event) ||
-      '';
-
-    const orderRef =
-      (typeof body.orderReference === 'string' && body.orderReference) ||
-      (typeof body.orderRef === 'string' && body.orderRef) ||
-      (typeof body.reference === 'string' && body.reference) ||
-      (typeof (body.order as { reference?: string } | undefined)?.reference === 'string'
-        ? (body.order as { reference: string }).reference
-        : '') ||
-      '';
-
-    // Acknowledge unknown / non-payment events quickly
-    const isPaymentEvent =
-      !eventName ||
-      /payment\.(completed|captured|purchased)/i.test(eventName) ||
-      /ORDER_PURCHASED|PURCHASED|CAPTURED/i.test(eventName);
-
-    if (!orderRef) {
-      console.warn('[payment/webhook] Missing order reference', { eventName });
-      return NextResponse.json({ received: true, skipped: true, reason: 'no_order_ref' });
-    }
-
-    if (!isPaymentEvent) {
-      return NextResponse.json({ received: true, skipped: true, reason: 'ignored_event' });
-    }
-
-    if (hasCreatedDraftForPayment(orderRef)) {
-      return NextResponse.json({ received: true, duplicate: true, orderRef });
-    }
-
-    const status = await getOrderStatus(orderRef);
-    if (!status.paid) {
-      return NextResponse.json({
-        received: true,
-        skipped: true,
-        reason: 'not_paid',
-        status: status.status,
-      });
-    }
-
-    const payload = status.checkoutPayload
-      ? decodeCheckoutPayload(status.checkoutPayload)
-      : null;
-
-    if (!payload) {
-      console.warn(
-        '[payment/webhook] Paid order without checkout payload — cannot create draft order',
-        orderRef
-      );
-      return NextResponse.json({
-        received: true,
-        skipped: true,
-        reason: 'no_checkout_payload',
-        orderRef,
-      });
-    }
-
-    const draftOrder = await createDraftOrder(
-      {
-        lineItems: payload.items.map((item) => ({
-          variantId: item.merchandiseId,
-          quantity: item.quantity,
-          title: item.title,
-          price: item.priceAmount,
-        })),
-        email: payload.customer.email,
-        phone: payload.customer.phone,
-        shippingAddress: {
-          firstName: payload.customer.firstName,
-          lastName: payload.customer.lastName,
-          address1: payload.shipping.address1,
-          address2: payload.shipping.address2 || '',
-          city: payload.shipping.city,
-          province: emirateLabel(payload.shipping.emirate),
-          country: payload.shipping.country || 'AE',
-          zip: payload.shipping.zip || '',
-          phone: payload.customer.phone,
-        },
-        note: `N-Genius ref: ${orderRef} (webhook)`,
-        currencyCode: payload.currencyCode,
-        tags: ['n-genius', 'headless-checkout', 'webhook', `ref:${orderRef}`],
-      },
-      orderRef
-    );
-
-    return NextResponse.json({
-      received: true,
-      orderRef,
-      draftOrder: {
-        id: draftOrder.id,
-        name: draftOrder.name,
-        stub: draftOrder.stub,
-      },
-    });
+    const result = await fulfilPayment(orderRef);
+    return NextResponse.json({ received: true, outcome: result.outcome });
   } catch (error) {
-    console.error('[payment/webhook]', error);
-    // Return 200 where possible to avoid endless retries on malformed payloads;
-    // still 500 for unexpected failures so N-Genius can retry.
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Webhook processing failed' },
-      { status: 500 }
-    );
+    console.error('[payment/webhook]', orderRef, error);
+    return NextResponse.json({ error: 'Webhook processing failed' }, { status: 500 });
   }
 }

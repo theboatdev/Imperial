@@ -391,7 +391,6 @@
     "successBreadcrumb": "订单已确认",
     "successTitle": "支付成功",
     "successMessage": "感谢您。订单 {order} 已记录。我们的团队将从穆萨法确认履约。",
-    "stubNote": "本地模拟模式：支付已模拟（未设置 NGENIUS_API_KEY）。若无 SHOPIFY_ADMIN_TOKEN，Shopify 草稿订单也可能为模拟。",
     "verifying": "正在确认支付…",
     "verifyError": "无法确认此支付。如已扣款，请携带支付参考联系 Imperial。",
     "verifyFailedTitle": "支付确认失败",

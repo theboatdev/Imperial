@@ -1,9 +1,3 @@
-/**
- * N-Genius (Network International) Hosted Payment Page client.
- * When NGENIUS_API_KEY is missing, createOrder / getOrderStatus run in stub mode
- * so the checkout UI can be exercised locally without credentials.
- */
-
 export type NGeniusOrderStatus =
   | 'STARTED'
   | 'AWAIT_3DS'
@@ -13,45 +7,71 @@ export type NGeniusOrderStatus =
   | 'CANCELLED'
   | 'UNKNOWN';
 
+export interface NGeniusBillingAddress {
+  firstName: string;
+  lastName: string;
+  address1: string;
+  city: string;
+  countryCode: string;
+}
+
 export interface CreateNGeniusOrderInput {
-  /** Amount in major units (e.g. 100.00) — converted to minor units for the API */
-  amountMajor: number;
+  amountMinor: number;
   currencyCode: string;
   email: string;
+  billingAddress: NGeniusBillingAddress;
   redirectUrl: string;
   cancelUrl: string;
-  merchantOrderReference?: string;
-  /** Opaque string payload for verify/webhook (e.g. JSON checkout details) */
-  checkoutPayload?: string;
+  merchantOrderReference: string;
+  language?: string;
 }
 
 export interface CreateNGeniusOrderResult {
   orderRef: string;
   paymentUrl: string;
-  stub: boolean;
 }
 
 export interface NGeniusOrderStatusResult {
-  orderRef: string;
   status: NGeniusOrderStatus;
   paid: boolean;
   amountMinor?: number;
   currencyCode?: string;
-  email?: string;
-  checkoutPayload?: string;
-  stub: boolean;
-  raw?: unknown;
+  merchantOrderReference?: string;
 }
 
-const STUB_ORDER_REF = 'STUB_TEST';
+const REQUEST_TIMEOUT_MS = 15_000;
+const IDENTITY_MEDIA_TYPE = 'application/vnd.ni-identity.v1+json';
+const PAYMENT_MEDIA_TYPE = 'application/vnd.ni-payment.v2+json';
+const LIVE_ENVIRONMENTS = ['live', 'production', 'prod'];
 
-function isStubMode(): boolean {
-  return !process.env.NGENIUS_API_KEY?.trim();
+function apiKey(): string {
+  const key = process.env.NGENIUS_API_KEY?.trim();
+  if (!key) {
+    throw new Error('NGENIUS_API_KEY is not configured');
+  }
+  return key;
+}
+
+function environment(): 'live' | 'sandbox' {
+  const value = process.env.NGENIUS_ENV?.trim().toLowerCase() ?? '';
+  if (LIVE_ENVIRONMENTS.includes(value)) {
+    return 'live';
+  }
+  if (value !== 'sandbox') {
+    throw new Error('NGENIUS_ENV must be set to "live" or "sandbox"');
+  }
+  if (process.env.NODE_ENV === 'production' && process.env.NGENIUS_ALLOW_SANDBOX !== 'true') {
+    throw new Error('N-Genius sandbox is not allowed in production');
+  }
+  return 'sandbox';
+}
+
+export function isSandbox(): boolean {
+  return environment() === 'sandbox';
 }
 
 function baseUrl(): string {
-  const env = (process.env.NGENIUS_ENV || 'sandbox').toLowerCase();
-  if (env === 'production' || env === 'prod') {
+  if (environment() === 'live') {
     return (
       process.env.NGENIUS_BASE_URL_PROD ||
       'https://api-gateway.ngenius-payments.com'
@@ -71,199 +91,139 @@ function outletRef(): string {
   return ref;
 }
 
-/** Convert major currency units to minor (fils/cents). */
-export function toMinorUnits(amountMajor: number): number {
-  return Math.round(amountMajor * 100);
+export function isValidOrderRef(ref: string): boolean {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(ref);
 }
 
-/**
- * Obtain a short-lived N-Genius access token.
- */
-export async function getAccessToken(): Promise<string> {
-  if (isStubMode()) {
-    return 'STUB_ACCESS_TOKEN';
-  }
+function ordersUrl(): string {
+  return `${baseUrl()}/transactions/outlets/${outletRef()}/orders`;
+}
 
-  const apiKey = process.env.NGENIUS_API_KEY!.trim();
-  const url = `${baseUrl()}/identity/auth/access-token`;
-
+async function sendRequest<T>(action: string, url: string, init: RequestInit): Promise<T> {
   const response = await fetch(url, {
-    method: 'POST',
-    headers: {
-      Authorization: `Basic ${apiKey}`,
-      'Content-Type': 'application/vnd.ni-identity.v1+json',
-      Accept: 'application/vnd.ni-identity.v1+json',
-    },
+    ...init,
     cache: 'no-store',
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   });
 
   if (!response.ok) {
     const body = await response.text().catch(() => '');
-    throw new Error(
-      `N-Genius auth failed (${response.status}): ${body || response.statusText}`
-    );
+    throw new Error(`N-Genius ${action} failed (${response.status}): ${body || response.statusText}`);
   }
+  return (await response.json()) as T;
+}
 
-  const data = (await response.json()) as { access_token?: string };
+async function getAccessToken(): Promise<string> {
+  const data = await sendRequest<{ access_token?: string }>(
+    'auth',
+    `${baseUrl()}/identity/auth/access-token`,
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Basic ${apiKey()}`,
+        'Content-Type': IDENTITY_MEDIA_TYPE,
+        Accept: IDENTITY_MEDIA_TYPE,
+      },
+    }
+  );
+
   if (!data.access_token) {
     throw new Error('N-Genius auth response missing access_token');
   }
   return data.access_token;
 }
 
-/**
- * Create a PURCHASE order and return the Hosted Payment Page URL.
- * Stub: returns a local success URL with ref=STUB_TEST.
- */
 export async function createOrder(
   input: CreateNGeniusOrderInput
 ): Promise<CreateNGeniusOrderResult> {
-  if (isStubMode()) {
-    const stubUrl = input.redirectUrl.includes('?')
-      ? `${input.redirectUrl.split('?')[0]}?ref=${STUB_ORDER_REF}`
-      : `${input.redirectUrl}?ref=${STUB_ORDER_REF}`;
-
-    return {
-      orderRef: STUB_ORDER_REF,
-      paymentUrl: stubUrl,
-      stub: true,
-    };
+  if (!Number.isInteger(input.amountMinor) || input.amountMinor <= 0) {
+    throw new Error('Invalid order amount');
   }
 
   const token = await getAccessToken();
-  const amountMinor = toMinorUnits(input.amountMajor);
-  const url = `${baseUrl()}/transactions/outlets/${outletRef()}/orders`;
-
-  const payload = {
-    action: 'PURCHASE',
-    amount: {
-      currencyCode: input.currencyCode,
-      value: amountMinor,
-    },
-    emailAddress: input.email,
-    merchantOrderReference: input.merchantOrderReference,
-    merchantAttributes: {
-      redirectUrl: input.redirectUrl,
-      cancelUrl: input.cancelUrl,
-      skipConfirmationPage: true,
-      ...(input.checkoutPayload
-        ? { checkoutPayload: input.checkoutPayload }
-        : {}),
-    },
-  };
-
-  const response = await fetch(url, {
+  const data = await sendRequest<{
+    reference?: string;
+    _links?: { payment?: { href?: string } };
+  }>('create order', ordersUrl(), {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/vnd.ni-payment.v2+json',
-      Accept: 'application/vnd.ni-payment.v2+json',
+      'Content-Type': PAYMENT_MEDIA_TYPE,
+      Accept: PAYMENT_MEDIA_TYPE,
     },
-    body: JSON.stringify(payload),
-    cache: 'no-store',
+    body: JSON.stringify({
+      action: 'PURCHASE',
+      amount: { currencyCode: input.currencyCode, value: input.amountMinor },
+      emailAddress: input.email,
+      billingAddress: input.billingAddress,
+      merchantOrderReference: input.merchantOrderReference,
+      language: input.language,
+      merchantAttributes: {
+        redirectUrl: input.redirectUrl,
+        cancelUrl: input.cancelUrl,
+        skipConfirmationPage: true,
+      },
+    }),
   });
-
-  if (!response.ok) {
-    const body = await response.text().catch(() => '');
-    throw new Error(
-      `N-Genius create order failed (${response.status}): ${body || response.statusText}`
-    );
-  }
-
-  const data = (await response.json()) as {
-    reference?: string;
-    _links?: { payment?: { href?: string } };
-  };
 
   const orderRef = data.reference;
   const paymentUrl = data._links?.payment?.href;
-
   if (!orderRef || !paymentUrl) {
     throw new Error('N-Genius create order response missing reference or payment URL');
   }
-
-  return { orderRef, paymentUrl, stub: false };
+  return { orderRef, paymentUrl };
 }
 
 function mapStateToStatus(state: string | undefined): NGeniusOrderStatus {
-  const s = (state || '').toUpperCase();
-  if (
-    s === 'PURCHASED' ||
-    s === 'CAPTURED' ||
-    s === 'PARTIALLY_CAPTURED'
-  ) {
-    return s === 'PARTIALLY_CAPTURED' ? 'CAPTURED' : (s as NGeniusOrderStatus);
+  const value = (state || '').toUpperCase();
+  if (value.includes('3DS')) return 'AWAIT_3DS';
+
+  switch (value) {
+    case 'STARTED':
+    case 'PURCHASED':
+    case 'CAPTURED':
+      return value;
+    case 'FAILED':
+    case 'CLOSED':
+      return 'FAILED';
+    case 'CANCELLED':
+    case 'REVERSED':
+      return 'CANCELLED';
+    default:
+      return 'UNKNOWN';
   }
-  if (s === 'FAILED' || s === 'CLOSED') return 'FAILED';
-  if (s === 'CANCELLED') return 'CANCELLED';
-  if (s === 'STARTED') return 'STARTED';
-  if (s.includes('3DS')) return 'AWAIT_3DS';
-  return 'UNKNOWN';
 }
 
 function isPaidStatus(status: NGeniusOrderStatus): boolean {
   return status === 'PURCHASED' || status === 'CAPTURED';
 }
 
-/**
- * Fetch order status from N-Genius.
- * Stub: STUB_TEST (and any ref starting with STUB_) is treated as paid.
- */
-export async function getOrderStatus(
-  orderRef: string
-): Promise<NGeniusOrderStatusResult> {
-  if (isStubMode() || orderRef === STUB_ORDER_REF || orderRef.startsWith('STUB_')) {
-    return {
-      orderRef,
-      status: 'PURCHASED',
-      paid: true,
-      stub: true,
-    };
+export async function getOrderStatus(orderRef: string): Promise<NGeniusOrderStatusResult> {
+  if (!isValidOrderRef(orderRef)) {
+    throw new Error('Invalid N-Genius order reference');
   }
 
   const token = await getAccessToken();
-  const url = `${baseUrl()}/transactions/outlets/${outletRef()}/orders/${orderRef}`;
-
-  const response = await fetch(url, {
+  const data = await sendRequest<{
+    merchantOrderReference?: string;
+    amount?: { value?: number; currencyCode?: string };
+    _embedded?: { payment?: Array<{ state?: string }> };
+  }>('get order', `${ordersUrl()}/${orderRef}`, {
     method: 'GET',
     headers: {
       Authorization: `Bearer ${token}`,
-      Accept: 'application/vnd.ni-payment.v2+json',
+      Accept: PAYMENT_MEDIA_TYPE,
     },
-    cache: 'no-store',
   });
 
-  if (!response.ok) {
-    const body = await response.text().catch(() => '');
-    throw new Error(
-      `N-Genius get order failed (${response.status}): ${body || response.statusText}`
-    );
-  }
-
-  const data = (await response.json()) as {
-    reference?: string;
-    _embedded?: {
-      payment?: Array<{
-        state?: string;
-        amount?: { value?: number; currencyCode?: string };
-      }>;
-    };
-    emailAddress?: string;
-    merchantAttributes?: { checkoutPayload?: string };
-  };
-
-  const payment = data._embedded?.payment?.[0];
-  const status = mapStateToStatus(payment?.state);
+  const statuses = (data._embedded?.payment ?? []).map((payment) => mapStateToStatus(payment.state));
+  const paidStatus = statuses.find(isPaidStatus);
 
   return {
-    orderRef: data.reference || orderRef,
-    status,
-    paid: isPaidStatus(status),
-    amountMinor: payment?.amount?.value,
-    currencyCode: payment?.amount?.currencyCode,
-    email: data.emailAddress,
-    checkoutPayload: data.merchantAttributes?.checkoutPayload,
-    stub: false,
-    raw: data,
+    status: paidStatus ?? statuses.at(-1) ?? 'UNKNOWN',
+    paid: paidStatus !== undefined,
+    amountMinor: data.amount?.value,
+    currencyCode: data.amount?.currencyCode,
+    merchantOrderReference: data.merchantOrderReference,
   };
 }
